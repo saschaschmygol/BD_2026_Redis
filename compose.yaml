@@ -1,0 +1,31 @@
+services:
+  app:
+    build: .
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/hosting
+      DB_USERNAME: hosting
+      DB_PASSWORD: hosting
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:17-alpine
+    container_name: hosting-postgres
+    environment:
+      POSTGRES_DB: hosting
+      POSTGRES_USER: hosting
+      POSTGRES_PASSWORD: hosting
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hosting -d hosting"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+volumes:
+  postgres_data:
