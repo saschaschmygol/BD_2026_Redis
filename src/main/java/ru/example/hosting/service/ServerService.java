@@ -3,6 +3,7 @@ package ru.example.hosting.service;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
 import jakarta.persistence.criteria.*;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -21,14 +22,21 @@ public class ServerService {
     private final ServerRepository servers;
     private final DataCenterRepository dataCenters;
     @PersistenceContext private EntityManager entityManager;
-    public ServerService(ServerRepository servers, DataCenterRepository dataCenters) { this.servers=servers; this.dataCenters=dataCenters; }
+    private final ApplicationEventPublisher events;
+    public ServerService(ServerRepository servers, DataCenterRepository dataCenters, ApplicationEventPublisher events) {
+        this.servers = servers;
+        this.dataCenters = dataCenters;
+        this.events = events;
+    }
 
     @Transactional public Views.ServerView create(Requests.ServerCreate request) {
         DataCenter center = dataCenters.findById(request.dataCenterId()).orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Дата-центр не найден"));
         Server server = new Server(request.hostname(), request.cpuCores(), request.ramGb(), request.status());
         center.addServer(server);
         server.setWarrantyCard(new WarrantyCard(request.warrantySerial(), request.warrantyValidUntil()));
-        return Views.ServerView.of(servers.save(server));
+        Views.ServerView view = Views.ServerView.of(servers.save(server));
+        events.publishEvent(new ServerRanking.ScoreChanged(view.id()));
+        return view;
     }
     @Transactional(readOnly = true) public List<Views.ServerView> list(String status, Long dataCenterId, Integer minRamGb) {
         CriteriaBuilder cb = entityManager.getCriteriaBuilder();

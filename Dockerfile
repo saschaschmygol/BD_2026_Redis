@@ -6,7 +6,7 @@ RUN apk add --no-cache openjdk17-jdk maven
 WORKDIR /build
 COPY pom.xml ./
 COPY src ./src
-RUN mvn --batch-mode --no-transfer-progress package
+RUN --mount=type=cache,target=/root/.m2/repository mvn --batch-mode --no-transfer-progress package
 
 FROM java-runtime AS app
 WORKDIR /app

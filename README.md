@@ -1,6 +1,6 @@
 # Redis в Hosting Provider
 
-PostgreSQL остаётся источником истины. Redis хранит копию справочника дата-центров и временные счётчики просмотров серверов.
+PostgreSQL остаётся источником истины. Redis хранит копию справочника дата-центров, временные счётчики просмотров и рейтинг серверов по числу аренд.
 
 ## 1. Подключение
 
@@ -117,4 +117,66 @@ curl.exe -s -o NUL -w "%{http_code}\n" "$api/servers/-1"
 
 docker compose exec -T redis redis-cli --raw EXISTS server:views:-1
 # 0
+```
+
+## 4. Рейтинг серверов по количеству аренд
+
+В Sorted Set `ranking:server-rentals` участник — ID сервера, балл — число всех его аренд, включая завершённые. Имена серверов приложение получает из PostgreSQL. Новый сервер начинает с нуля. После фиксации транзакции создания сервера или аренды приложение записывает актуальный балл через `ZADD`.
+
+- `GET /api/servers/ranking?limit=2` возвращает топ-2 через `ZREVRANGE ... WITHSCORES`. По умолчанию выводятся 10 серверов.
+- `GET /api/servers/ranking/{id}` возвращает место сервера через `ZREVRANK`. В Redis нумерация начинается с 0, в REST — с 1. При одинаковых баллах Redis сортирует строковые ID в обратном лексикографическом порядке.
+
+При старте приложения и при обращении к отсутствующему ключу рейтинг пересобирается из PostgreSQL через `ServerRepository.countRentalsByServer()`.
+
+### Проверка в PowerShell
+
+Скопируйте блок целиком в PowerShell из корня проекта при запущенном приложении. Скрипт создаёт дата-центр, клиента, два сервера и три аренды. В конце он удаляет только ключ рейтинга и проверяет его восстановление. В комментариях приведён пример для пустой базы. Имена генерируются при каждом запуске, а ID и места зависят от данных в базе.
+
+```powershell
+$api = 'http://localhost:8080/api'
+$tag = [guid]::NewGuid().ToString('N').Substring(0, 8)
+function New-HostingRecord($path, $data) {
+    Invoke-RestMethod -Method Post -Uri "$api/$path" -ContentType 'application/json' -Body ($data | ConvertTo-Json)
+}
+
+$dc = New-HostingRecord 'data-centers' @{name="DC-$tag"; location='Perm'}
+$client = New-HostingRecord 'clients' @{name="Client-$tag"; email="$tag@example.net"}
+$a, $b = foreach ($prefix in 'alpha','beta') {
+    New-HostingRecord 'servers' @{
+        hostname="$prefix-$tag.example.net"; cpuCores=4; ramGb=16; status='AVAILABLE'
+        dataCenterId=$dc.id; warrantySerial="$prefix-$tag"; warrantyValidUntil='2029-01-01'
+    }
+}
+$key = 'ranking:server-rentals'
+docker compose exec -T redis redis-cli --raw ZSCORE $key $a.id
+# 0
+
+$day = 0
+foreach ($server in $a,$b,$a) {
+    $day++
+    $null = New-HostingRecord 'rentals' @{
+        clientId=$client.id; serverId=$server.id; monthlyPrice=5000
+        startDate="2026-01-0$day"; endDate="2026-01-0$day"
+    }
+}
+
+curl.exe -sS -w "\n" "$api/servers/ranking?limit=2"
+# [{"rank":1,"serverId":1,"hostname":"alpha-2cfbe55f.example.net","rentalCount":2},{"rank":2,"serverId":2,"hostname":"beta-2cfbe55f.example.net","rentalCount":1}]
+curl.exe -sS -w "\n" "$api/servers/ranking/$($b.id)"
+# {"rank":2,"serverId":2,"hostname":"beta-2cfbe55f.example.net","rentalCount":1}
+
+docker compose exec -T redis redis-cli --raw ZREVRANGE $key 0 1 WITHSCORES
+# 1
+# 2
+# 2
+# 1
+docker compose exec -T redis redis-cli --raw ZREVRANK $key $b.id
+# 1
+
+docker compose exec -T redis redis-cli --raw DEL $key
+# 1
+curl.exe -sS -w "\n" "$api/servers/ranking?limit=2"
+# [{"rank":1,"serverId":1,"hostname":"alpha-2cfbe55f.example.net","rentalCount":2},{"rank":2,"serverId":2,"hostname":"beta-2cfbe55f.example.net","rentalCount":1}]
+docker compose exec -T redis redis-cli --raw ZSCORE $key $a.id
+# 2
 ```
