@@ -1,6 +1,6 @@
 # Redis в Hosting Provider
 
-PostgreSQL остаётся источником истины. Redis хранит копию справочника дата-центров.
+PostgreSQL остаётся источником истины. Redis хранит копию справочника дата-центров и временные счётчики просмотров серверов.
 
 ## 1. Подключение
 
@@ -59,4 +59,62 @@ $ docker compose exec redis redis-cli --raw GET dataCenters::all
 [{"id":1,"name":"Cache DC","location":"Perm"}]
 $ docker compose exec redis redis-cli TTL dataCenters::all
 60
+```
+
+## 3. Счётчик просмотров карточки сервера
+
+Каждый успешный `GET /api/servers/{id}` увеличивает счётчик `server:views:{id}` на единицу. Заголовок ответа `X-View-Count` показывает новое значение. Просмотр списка серверов и запросы с ответом 404 не учитываются.
+
+`ServerViewCounter` через `StringRedisTemplate` выполняет `INCR` и `EXPIRE ... 86400 NX` в одном атомарном Lua-скрипте. Срок жизни ключа составляет 24 часа с первого просмотра. Следующие просмотры не продлевают срок. После истечения TTL отсчёт начинается с единицы. При ошибке Redis приложение возвращает карточку без заголовка счётчика.
+
+### Проверка через REST и redis-cli
+
+Скопируйте весь блок в PowerShell из корня проекта при запущенном приложении. Каждый запуск создаёт новый дата-центр и сервер в PostgreSQL. ID подставляются автоматически. Строки с `#` показывают пример вывода. ID и оставшееся время могут отличаться.
+
+```powershell
+$api = 'http://localhost:8080/api'
+$tag = [guid]::NewGuid().ToString('N').Substring(0, 8)
+
+$dcBody = @{ name = "View DC $tag"; location = 'Perm' } | ConvertTo-Json
+$dc = Invoke-RestMethod -Method Post -Uri "$api/data-centers" -ContentType 'application/json' -Body $dcBody
+$dc.id
+# 1
+
+$serverBody = @{
+    hostname = "view-$tag.example.net"
+    cpuCores = 4
+    ramGb = 16
+    status = 'AVAILABLE'
+    dataCenterId = $dc.id
+    warrantySerial = "V-$tag"
+    warrantyValidUntil = '2029-01-01'
+} | ConvertTo-Json
+$server = Invoke-RestMethod -Method Post -Uri "$api/servers" -ContentType 'application/json' -Body $serverBody
+$server.id
+# 1
+
+1..3 | ForEach-Object {
+    $r = Invoke-WebRequest -UseBasicParsing -Uri "$api/servers/$($server.id)"
+    "$($r.StatusCode) X-View-Count: $($r.Headers['X-View-Count'])"
+    Start-Sleep -Seconds 1
+}
+# 200 X-View-Count: 1
+# 200 X-View-Count: 2
+# 200 X-View-Count: 3
+
+$key = "server:views:$($server.id)"
+docker compose exec -T redis redis-cli --raw --scan --pattern $key
+# server:views:1
+
+docker compose exec -T redis redis-cli --raw GET $key
+# 3
+
+docker compose exec -T redis redis-cli --raw TTL $key
+# 86397
+
+curl.exe -s -o NUL -w "%{http_code}\n" "$api/servers/-1"
+# 404
+
+docker compose exec -T redis redis-cli --raw EXISTS server:views:-1
+# 0
 ```
