@@ -2,6 +2,12 @@
 
 PostgreSQL остаётся источником истины. Redis хранит копию справочника дата-центров, временные счётчики просмотров и рейтинг серверов по числу аренд.
 
+| Сценарий | REST | Ключ Redis |
+|---|---|---|
+| Кэш дата-центров | `GET`, `POST /api/data-centers` | `dataCenters::all` |
+| Просмотры сервера | `GET /api/servers/{id}` | `server:views:{id}` |
+| Рейтинг по арендам | `GET /api/servers/ranking?limit=2`, `GET /api/servers/ranking/{id}` | `ranking:server-rentals` |
+
 ## 1. Подключение
 
 - В `docker-compose.yml` добавлен сервис `redis` с образом `redis:8.2.2-alpine`.
@@ -9,25 +15,33 @@ PostgreSQL остаётся источником истины. Redis храни�
 - В Docker Compose приложение подключается к `redis:6379` через настройку `SPRING_DATA_REDIS_HOST=redis`. С хоста Redis доступен по адресу `127.0.0.1:6379`.
 - В `application.yml` отключено автоматическое создание Redis-репозиториев. Существующие JPA-репозитории продолжают работать с PostgreSQL.
 
-### Запуск
+### 🚀 Запуск
 
-Из корня проекта выполните команду
+Запустите Docker Desktop и выполните команду из корня проекта.
 
 ```bash
 docker compose up -d
 ```
 
-Если приложение уже собиралось до добавления кэша, выполните `docker compose up -d --build`.
+Если образ приложения собран из старой версии кода, выполните `docker compose up -d --build`.
 
 Приложение стартует после успешных проверок готовности PostgreSQL и Redis. Для проверки Redis Compose выполняет `redis-cli ping`.
 
-### Проверка Redis
+### Проверка приложения и Redis
 
-```bash
-docker compose exec redis redis-cli ping
+```powershell
+docker compose ps
+# app запущен, postgres и redis имеют статус healthy
+
+docker compose exec -T redis redis-cli ping
+# PONG
+
+curl.exe -fsS -w "\nHTTP %{http_code}\n" http://localhost:8080/api/data-centers
+# []
+# HTTP 200
 ```
 
-Ожидаемый ответ — `PONG`.
+На пустой базе API возвращает `[]`. Если приложение ещё запускается, дождитесь строки `Started HostingApplication` в `docker compose logs app` и повторите запрос.
 
 ## 2. Кэш справочника дата-центров
 
@@ -39,27 +53,49 @@ docker compose exec redis redis-cli ping
 
 ### Как повторить проверку
 
-Откройте логи командой `docker compose logs -f app`. Если ключ уже есть, подождите 60 секунд без запросов. Затем выполните шаги в течение минуты. Для POST выберите уникальное имя.
+Скопируйте весь блок в PowerShell. Он создаёт два дата-центра с уникальными именами. Первый POST сбрасывает кэш перед проверкой.
 
-1. Дважды отправьте `GET http://localhost:8080/api/data-centers`. Только первый запрос выполняет SELECT.
-2. Проверьте ключ и оставшееся время жизни. Ниже приведён вывод тестового запуска. Значение TTL зависит от времени проверки.
+```powershell
+$url = 'http://localhost:8080/api/data-centers'
+$key = 'dataCenters::all'
+$tag = [guid]::NewGuid().ToString('N').Substring(0, 8)
 
-```text
-$ docker compose exec redis redis-cli --scan --pattern "dataCenters:*"
-dataCenters::all
-$ docker compose exec redis redis-cli TTL dataCenters::all
-60
+@{name="Cache Start $tag"; location='Perm'} | ConvertTo-Json -Compress |
+    curl.exe -fsS -H 'Content-Type: application/json' --data-binary '@-' -w "\n" $url
+
+$since = [DateTime]::UtcNow.ToString('o')
+curl.exe -fsS -w "\n" $url
+curl.exe -fsS -w "\n" $url
+
+docker compose exec -T redis redis-cli --scan --pattern 'dataCenters:*'
+# dataCenters::all
+docker compose exec -T redis redis-cli TTL $key
+# около 60
+
+@{name="Cache Refresh $tag"; location='Perm'} | ConvertTo-Json -Compress |
+    curl.exe -fsS -H 'Content-Type: application/json' --data-binary '@-' -w "\n" $url
+docker compose exec -T redis redis-cli TTL $key
+# -2
+
+curl.exe -fsS -w "\n" $url
+curl.exe -fsS -w "\n" $url
+docker compose exec -T redis redis-cli --raw GET $key
+# JSON-массив DTO, включая Cache Refresh с текущим суффиксом
+docker compose exec -T redis redis-cli TTL $key
+# около 60
+
+docker compose logs --since $since app |
+    Select-String 'from data_centers|No cache entry|Cache entry for|Invalidating cache' |
+    ForEach-Object { $_.Line -replace '^.*? : ', '' -replace '(Invalidating cache key \[all\]).*', '$1' }
 ```
 
-3. Отправьте `POST http://localhost:8080/api/data-centers` с заголовком `Content-Type: application/json` и телом `{"name":"Cache DC","location":"Perm"}`. До следующего GET команда TTL возвращает `-2` — ключ удалён.
-4. Повторите GET дважды. Первый запрос читает обновлённый список из PostgreSQL, второй получает его из Redis. В тесте на пустой базе Redis вернул следующие данные.
-
-```text
-$ docker compose exec redis redis-cli --raw GET dataCenters::all
-[{"id":1,"name":"Cache DC","location":"Perm"}]
-$ docker compose exec redis redis-cli TTL dataCenters::all
-60
-```
+| Шаг | Что видно в логах |
+|---|---|
+| Первый GET | `No cache entry` и `select ... from data_centers` |
+| Второй GET | `Cache entry for key 'all' found` |
+| POST | `Invalidating cache key [all]`, затем команда TTL возвращает `-2` |
+| Следующий GET | `No cache entry` и новый `select ... from data_centers` |
+| Повторный GET | `Cache entry for key 'all' found` |
 
 ## 3. Счётчик просмотров карточки сервера
 
@@ -94,13 +130,13 @@ $server.id
 # 1
 
 1..3 | ForEach-Object {
-    $r = Invoke-WebRequest -UseBasicParsing -Uri "$api/servers/$($server.id)"
-    "$($r.StatusCode) X-View-Count: $($r.Headers['X-View-Count'])"
+    curl.exe -fsS -D - -o NUL "$api/servers/$($server.id)" |
+        Select-String -Pattern '^HTTP/', '^X-View-Count:'
     Start-Sleep -Seconds 1
 }
-# 200 X-View-Count: 1
-# 200 X-View-Count: 2
-# 200 X-View-Count: 3
+# HTTP/1.1 200 и X-View-Count: 1
+# HTTP/1.1 200 и X-View-Count: 2
+# HTTP/1.1 200 и X-View-Count: 3
 
 $key = "server:views:$($server.id)"
 docker compose exec -T redis redis-cli --raw --scan --pattern $key
@@ -179,4 +215,18 @@ curl.exe -sS -w "\n" "$api/servers/ranking?limit=2"
 # [{"rank":1,"serverId":1,"hostname":"alpha-2cfbe55f.example.net","rentalCount":2},{"rank":2,"serverId":2,"hostname":"beta-2cfbe55f.example.net","rentalCount":1}]
 docker compose exec -T redis redis-cli --raw ZSCORE $key $a.id
 # 2
+docker compose exec -T redis redis-cli --raw ZSCORE $key $b.id
+# 1
 ```
+
+## 5. ✅ Демонстрация и самопроверка
+
+Запустите проект по инструкции из пункта 1. Выполните блоки PowerShell из пунктов 2–4. Каждый блок сам создаёт нужные записи и подставляет их ID. Строки с `#` показывают ожидаемый вывод.
+
+| Пункт задания | Класс / метод или файл |
+|---|---|
+| **1. Подключение Redis** | [docker-compose.yml](docker-compose.yml) — сервис `redis`, образ и проверка готовности. [pom.xml](pom.xml) — `spring-boot-starter-data-redis`. [application.yml](src/main/resources/application.yml) — настройки Spring Data Redis. |
+| **2. Кэш с TTL 60 секунд** | `CacheConfig.dataCenterCache()` — TTL и сериализация DTO. `DataCenterService.list()` — `@Cacheable`. `DataCenterService.create()` — `@CacheEvict`. |
+| **3. Счётчик просмотров** | `ServerController.get()` — заголовок `X-View-Count`. `ServerViewCounter.recordView()` — `INCR` и TTL. |
+| **4. Рейтинг на Sorted Set** | `ServerService.create()`, `RentalService.create()` и `ServerRanking.update()` — обновление баллов после записи. `ServerRanking.top()`, `place()` и `rebuild()` — топ, место и восстановление из PostgreSQL. |
+| **5. Демонстрация** | `DataCenterController.list()/create()`, `ServerController.get()`, `ServerRankingController.top()/place()` — REST. Команды запуска, `curl.exe`, `redis-cli` и примеры вывода приведены в пунктах 1–4 этого README. |
