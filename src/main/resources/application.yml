@@ -1,6 +1,10 @@
 spring:
   application:
     name: hosting-provider
+  data:
+    redis:
+      repositories:
+        enabled: false
   datasource:
     url: ${DB_URL:jdbc:postgresql://localhost:5432/hosting}
     username: ${DB_USERNAME:hosting}

@@ -5,11 +5,24 @@ services:
       DB_URL: jdbc:postgresql://postgres:5432/hosting
       DB_USERNAME: hosting
       DB_PASSWORD: hosting
+      SPRING_DATA_REDIS_HOST: redis
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:
       postgres:
         condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  redis:
+    image: redis:8.2.2-alpine
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
   postgres:
     image: postgres:17-alpine
